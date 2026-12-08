@@ -1,17 +1,24 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 
 use message_encoding::MessageEncoding;
 use sequenced_broadcast::SequencedReceiver;
 use tokio::{
     sync::{
-        mpsc::{Receiver, Sender},
+        mpsc::{error::TrySendError, Receiver, Sender},
         watch,
     },
     task::JoinHandle,
+    time::Instant,
 };
 
 use crate::{
-    cluster::node_state::{NodeState, SyncStatus},
+    cluster::{
+        failure_log::{FailureEpisode, FailureLog},
+        node_state::{NodeState, SyncStatus},
+    },
     protocol::messages::{SyncRequest, SyncResponse, PROTOCOL_VERSION},
     state::{
         deterministic_state::DeterministicState,
@@ -29,11 +36,81 @@ const ACCEPT_RETRY_DELAY_MAX: Duration = Duration::from_secs(1);
 pub struct RpcServer<A: SyncIOAddress, D: DeterministicState> {
     state: Arc<NodeState<A, D>>,
     actions_tx: Sender<(A, D::Action)>,
+    rejected_actions: StdMutex<RejectedActions>,
+}
+
+/// Forwarded actions refused because the local action queue was full.
+#[derive(Default)]
+struct RejectedActions {
+    total: u64,
+    episode: FailureEpisode,
 }
 
 impl<A: SyncIOAddress, D: DeterministicState> RpcServer<A, D> {
     pub fn new(state: Arc<NodeState<A, D>>, actions_tx: Sender<(A, D::Action)>) -> Self {
-        RpcServer { state, actions_tx }
+        RpcServer {
+            state,
+            actions_tx,
+            rejected_actions: StdMutex::new(RejectedActions::default()),
+        }
+    }
+
+    /// Forwarded actions refused since the node started because the local
+    /// action queue was full.
+    pub fn rejected_forwarded_actions(&self) -> u64 {
+        self.rejected_actions
+            .lock()
+            .expect("rejected actions lock poisoned")
+            .total
+    }
+
+    /// Queues a forwarded action without waiting for room. The action queue
+    /// is read only while this node leads or streams from a sync source, so
+    /// it stays full while the node resyncs. Waiting there would stall every
+    /// other request on the client's connection until the client times out,
+    /// and leave this task blocked after the client reconnects. A full queue
+    /// rejects the action instead, which the client counts as a failed
+    /// forward.
+    fn queue_forwarded_action(&self, peer_addr: A, source: A, action: D::Action) -> SyncResponse<A, D> {
+        let error = match self.actions_tx.try_send((source, action)) {
+            Ok(()) => {
+                let recovered = self
+                    .rejected_actions
+                    .lock()
+                    .expect("rejected actions lock poisoned")
+                    .episode
+                    .succeed(Instant::now());
+                if let Some(recovered) = recovered {
+                    tracing::info!(
+                        rejected = recovered.failures,
+                        rejecting_ms = recovered.failing_for.as_millis() as u64,
+                        "action queue accepting forwarded actions again"
+                    );
+                }
+                return SyncResponse::Ok;
+            }
+            Err(TrySendError::Full(_)) => "queue full",
+            Err(TrySendError::Closed(_)) => "queue closed",
+        };
+
+        let mut rejected = self.rejected_actions.lock().expect("rejected actions lock poisoned");
+        rejected.total += 1;
+        match rejected.episode.fail(Instant::now()) {
+            FailureLog::Started => {
+                tracing::warn!(?peer_addr, error, "rejecting forwarded actions, action queue cannot take them");
+            }
+            FailureLog::StillFailing { failures, failing_for } => {
+                tracing::warn!(
+                    ?peer_addr,
+                    error,
+                    rejected = failures,
+                    rejecting_ms = failing_for.as_millis() as u64,
+                    "rejecting forwarded actions, action queue cannot take them"
+                );
+            }
+            FailureLog::Quiet { .. } => {}
+        }
+        SyncResponse::FailedToQueueAction { source }
     }
 
     /// Handles one request from `peer_addr`. A client that is not
@@ -55,13 +132,7 @@ impl<A: SyncIOAddress, D: DeterministicState> RpcServer<A, D> {
             SyncRequest::MyAddress(_) => SyncResponse::UnexpectedRequest,
             SyncRequest::MyInaccessibleAddress(_) => SyncResponse::UnexpectedRequest,
 
-            SyncRequest::Action { source, action } => {
-                if self.actions_tx.send((source, action)).await.is_ok() {
-                    SyncResponse::Ok
-                } else {
-                    SyncResponse::FailedToQueueAction { source }
-                }
-            }
+            SyncRequest::Action { source, action } => self.queue_forwarded_action(peer_addr, source, action),
             SyncRequest::LeaderInformation(info) => {
                 if peer_accessible {
                     self.state.record_leader_info(peer_addr, info).await;
@@ -306,10 +377,13 @@ mod tests {
     use sequenced_broadcast::SequencedBroadcastSettings;
     use tokio::sync::{mpsc, Mutex};
 
+    use tracing::Level;
+
     use super::*;
     use crate::{
         protocol::messages::{ElectionTerm, LeaderMode, LeaderState},
         state::{recoverable_state::RecoverableStateDetails, subscribable_state::SubscribableState},
+        test_logs::CapturedLogs,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -464,5 +538,53 @@ mod tests {
             .await
             .expect("stream task must finish once the subscriber disconnects")
             .unwrap();
+    }
+
+    /// A server whose action queue holds one action and is read only by
+    /// the test.
+    fn server_with_action_queue(status: SyncStatus<u64>) -> (RpcServer<u64, TestState>, mpsc::Receiver<(u64, u64)>) {
+        let (_, state) = server(status);
+        let (actions_tx, actions_rx) = mpsc::channel(1);
+        (RpcServer::new(state, actions_tx), actions_rx)
+    }
+
+    /// While the node resyncs nothing reads its action queue. A forwarded
+    /// action must then be refused at once, so the client's other requests
+    /// on the same connection are still answered.
+    #[tokio::test(start_paused = true)]
+    async fn forwarded_action_is_rejected_at_once_while_action_queue_is_full() {
+        let (server, _actions_rx) = server_with_action_queue(SyncStatus::NotSynced);
+
+        let first = server
+            .handle(9, true, SyncRequest::Action { source: 9, action: 1 })
+            .await;
+        assert!(matches!(first, ResponseOrFeed::Response(SyncResponse::Ok)));
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            server.handle(9, true, SyncRequest::Action { source: 9, action: 2 }),
+        )
+        .await
+        .expect("a full action queue must not hold up the connection");
+        assert!(matches!(second, ResponseOrFeed::Response(SyncResponse::FailedToQueueAction { source: 9 })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_action_queue_counts_each_rejection_and_warns_once() {
+        let (logs, _guard) = CapturedLogs::start();
+        let (server, mut actions_rx) = server_with_action_queue(SyncStatus::NotSynced);
+
+        for action in 0..10 {
+            let _ = server.handle(9, true, SyncRequest::Action { source: 9, action }).await;
+        }
+        assert_eq!(server.rejected_forwarded_actions(), 9);
+        assert_eq!(logs.count(Level::WARN, "rejecting forwarded actions"), 1);
+
+        actions_rx.recv().await.unwrap();
+        let accepted = server
+            .handle(9, true, SyncRequest::Action { source: 9, action: 10 })
+            .await;
+        assert!(matches!(accepted, ResponseOrFeed::Response(SyncResponse::Ok)));
+        assert_eq!(logs.count(Level::INFO, "action queue accepting forwarded actions again"), 1);
     }
 }

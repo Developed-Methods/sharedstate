@@ -610,17 +610,14 @@ where
         })
     }
 
+    /// Drops the action when the target cannot take it. The peer
+    /// connections count each drop and log once per failure episode, so a
+    /// stalled target does not produce a line for every action.
     async fn forward_action(&self, target: I::Address, source: I::Address, action: D::Action) {
-        match self
+        let _dropped = self
             .peer_connections
             .try_enqueue_forwarded_action(target, source, action)
-            .await
-        {
-            Ok(()) => {}
-            Err(error) => {
-                tracing::warn!(?target, ?source, ?error, "failed to forward action to sync target");
-            }
-        }
+            .await;
     }
 }
 

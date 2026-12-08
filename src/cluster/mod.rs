@@ -13,6 +13,7 @@
 //! state through the gateway, follows the gateway address as its leader,
 //! and subscribes to whichever voter answers.
 
+mod failure_log;
 pub mod leader;
 pub mod node_state;
 pub mod peer_connections;

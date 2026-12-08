@@ -11,4 +11,10 @@ pub mod transport;
 
 mod utils;
 
-pub use service::{ConfigError, SharedState, SharedStateConfig, SharedStateRecoverableConfig, SharedStateSettings};
+#[cfg(test)]
+mod test_logs;
+
+pub use cluster::peer_connections::PeerLinkStats;
+pub use service::{
+    ConfigError, LinkStats, SharedState, SharedStateConfig, SharedStateRecoverableConfig, SharedStateSettings,
+};
