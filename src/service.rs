@@ -26,7 +26,7 @@ use crate::{
     cluster::{
         leader::{LeaderTask, LeaderTiming, PeerExpiry},
         node_state::{NodeState, PeerState, SyncStatus},
-        peer_connections::PeerConnections,
+        peer_connections::{PeerConnections, PeerLinkStats},
         peer_discovery::{PeerDiscoveryTask, PeerDiscoveryTiming},
         rpc_server::RpcServer,
         state_sync::{StateSyncTask, StateSyncTiming},
@@ -123,7 +123,20 @@ const ACTION_QUEUE_CAPACITY: usize = 512;
 pub struct SharedState<I: SyncIOListener, D: DeterministicState> {
     node: Arc<NodeState<I::Address, D>>,
     actions_tx: mpsc::Sender<(I::Address, D::Action)>,
+    peer_connections: Arc<PeerConnections<I, D>>,
+    rpc_server: Arc<RpcServer<I::Address, D>>,
     tasks: Vec<JoinHandle<()>>,
+}
+
+/// Failure counters for this node's links since it started, to export as
+/// metrics. The logs only mark when a failure starts and ends; these count
+/// each one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkStats<A> {
+    pub peers: Vec<(A, PeerLinkStats)>,
+    /// Actions other nodes forwarded here that were rejected because the
+    /// local action queue was full.
+    pub rejected_forwarded_actions: u64,
 }
 
 impl<I, D> SharedState<I, D>
@@ -212,7 +225,7 @@ where
             .unwrap_or(settings.discovery_timing.observation_interval * 2);
 
         let tasks = vec![
-            rpc_server.start_listener(io.clone(), settings.net.clone()),
+            rpc_server.clone().start_listener(io.clone(), settings.net.clone()),
             tokio::spawn(
                 PeerDiscoveryTask::new(node.clone(), peer_connections.clone(), settings.discovery_timing).run(),
             ),
@@ -223,14 +236,23 @@ where
                     .run(),
             ),
             tokio::spawn(
-                StateSyncTask::new(node.clone(), peer_connections, io, settings.net, actions_rx, settings.sync_timing)
-                    .run(),
+                StateSyncTask::new(
+                    node.clone(),
+                    peer_connections.clone(),
+                    io,
+                    settings.net,
+                    actions_rx,
+                    settings.sync_timing,
+                )
+                .run(),
             ),
         ];
 
         Ok(Self {
             node,
             actions_tx,
+            peer_connections,
+            rpc_server,
             tasks,
         })
     }
@@ -274,6 +296,13 @@ where
     /// Sender for queueing actions on behalf of other sources.
     pub fn actions_sender(&self) -> mpsc::Sender<(I::Address, D::Action)> {
         self.actions_tx.clone()
+    }
+
+    pub fn link_stats(&self) -> LinkStats<I::Address> {
+        LinkStats {
+            peers: self.peer_connections.link_stats(),
+            rejected_forwarded_actions: self.rpc_server.rejected_forwarded_actions(),
+        }
     }
 }
 
